@@ -372,8 +372,8 @@ def _windows_rules() -> list[CleanRule]:
     add(CleanRule(
         id="spotify_cache",
         name="Кэш Spotify",
-        description="Кэш обложек и данных Spotify.",
-        risk=Risk.SAFE,
+        description="Данные Spotify. Может потребоваться повторное скачивание музыки.",
+        risk=Risk.CAUTION,
         category="Кэш приложений",
         paths=(_join(local, "Spotify", "Storage"),),
         contents_only=True,

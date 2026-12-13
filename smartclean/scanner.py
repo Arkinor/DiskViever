@@ -8,7 +8,7 @@ import time
 
 from . import fsutil
 from .installed import collect_installed_programs
-from .models import CleanableItem, ScanResult
+from .models import CleanableItem, Risk, ScanResult
 from .orphans import find_orphans
 from .rules import CleanRule, build_default_rules
 
@@ -119,15 +119,20 @@ class Scanner:
             if rule.report_only:
                 note = "Только информация — удаление вручную системными средствами"
 
+            # CacheStorage может содержать данные для работы сайтов без сети.
+            offline = name.casefold() == "cachestorage" and rule.risk is Risk.SAFE
+            if offline:
+                note = "После очистки часть сайтов может перестать работать без сети."
+
             results.append(CleanableItem(
                 rule_id=rule.id,
                 name=name,
                 path=target,
                 size=size,
-                risk=rule.risk,
+                risk=Risk.CAUTION if offline else rule.risk,
                 category=rule.category,
                 description=rule.description,
-                can_delete=not rule.report_only,
+                can_delete=not rule.report_only and rule.risk is not Risk.DANGER,
                 contents_only=rule.contents_only,
                 note=note,
                 # Ничего не выбираем автоматически: пользователь должен

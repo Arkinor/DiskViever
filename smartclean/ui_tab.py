@@ -18,6 +18,28 @@ from .models import CleanableItem, Risk, ScanResult
 from .scanner import Scanner
 
 
+SIZE_FILTERS = {"Любой размер": 0, "От 10 МБ": 10 << 20, "От 100 МБ": 100 << 20, "От 1 ГБ": 1 << 30}
+VIEWS = ("Все результаты", "Безопасно", "Осторожно", "Только отчёт", "Остатки", "Выбранные")
+
+
+def matches(item: CleanableItem, query: str, view: str, minimum: int) -> bool:
+    if item.size < minimum:
+        return False
+    if view == "Выбранные" and not item.selected:
+        return False
+    if view == "Остатки" and not item.is_orphan:
+        return False
+    if view == "Только отчёт" and item.can_delete:
+        return False
+    if view in ("Безопасно", "Осторожно") and (
+        not item.can_delete or item.risk.label != view
+    ):
+        return False
+    return not query or any(query in value.casefold() for value in (
+        item.name, item.path, item.category, item.extra.get("rule_name", ""),
+    ))
+
+
 def _human(size: int) -> str:
     units = ("Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ")
     value = float(size)
@@ -58,7 +80,12 @@ class SmartCleanerTab(tk.Frame):
         self._pending_status: str | None = None
         self._status_job = None
         self._details_item: CleanableItem | None = None
-        self._filter_placeholder = "Фильтр: имя, путь или категория…"
+        self._filter_placeholder = "Имя, путь или программа"
+        self.view = tk.StringVar(value=VIEWS[0])
+        self.minimum = tk.StringVar(value=next(iter(SIZE_FILTERS)))
+        self.include_orphans = tk.BooleanVar(value=True)
+        self.count_text = tk.StringVar()
+        self.checked_orphans = True
 
         self._build_ui()
 
@@ -159,11 +186,13 @@ class SmartCleanerTab(tk.Frame):
             style="TCheckbutton",
         ).pack(side=tk.RIGHT, padx=(10, 0))
 
+        filters = tk.Frame(header, bg=theme.BACKGROUND_PANEL_COLOR)
+        filters.pack(fill=tk.X, padx=16, pady=(0, 8))
         filter_frame = tk.Frame(
-            actions, bg=theme.BACKGROUND_PANEL_COLOR_2,
+            filters, bg=theme.BACKGROUND_PANEL_COLOR_2,
             highlightthickness=1, highlightbackground=theme.BORDER_COLOR_SOFT,
         )
-        filter_frame.pack(side=tk.RIGHT, padx=(0, 6))
+        filter_frame.pack(side=tk.LEFT, padx=(0, 6))
 
         tk.Label(
             filter_frame, text="Поиск", bg=theme.BACKGROUND_PANEL_COLOR_2,
@@ -178,12 +207,25 @@ class SmartCleanerTab(tk.Frame):
             bd=0, highlightthickness=0,
         )
         self.filter_entry.pack(side=tk.LEFT, padx=(0, 6), pady=4)
-        self.filter_entry.bind("<KeyRelease>", lambda event: self._populate())
+        self.filter_var.trace_add("write", self._filter_changed)
         self.filter_entry.bind("<FocusIn>", self._on_filter_focus_in)
         self.filter_entry.bind("<FocusOut>", self._on_filter_focus_out)
         self.filter_entry.insert(0, self._filter_placeholder)
 
-        # ---------- Прогресс, статус, легенда ----------
+        for variable, values, width in (
+            (self.view, VIEWS, 16), (self.minimum, tuple(SIZE_FILTERS), 14),
+        ):
+            combo = ttk.Combobox(filters, textvariable=variable, values=values,
+                                 width=width, state="readonly")
+            combo.pack(side=tk.LEFT, padx=4)
+            combo.bind("<<ComboboxSelected>>", lambda event: self._populate())
+        ui_kit.make_button(filters, "Сбросить", self._reset_filters, "ghost").pack(side=tk.LEFT)
+        self.orphan_check = ttk.Checkbutton(
+            filters, text="Искать остатки программ", variable=self.include_orphans,
+        )
+        self.orphan_check.pack(side=tk.RIGHT)
+
+        # ---------- Статус ----------
         status_row = tk.Frame(header, bg=theme.BACKGROUND_PANEL_COLOR)
         status_row.pack(fill=tk.X, padx=16, pady=(0, 12))
 
@@ -201,13 +243,9 @@ class SmartCleanerTab(tk.Frame):
             font=theme.FONT_UI,
         ).pack(side=tk.LEFT)
 
-        legend = tk.Frame(status_row, bg=theme.BACKGROUND_PANEL_COLOR)
-        legend.pack(side=tk.RIGHT)
-        for risk in (Risk.SAFE, Risk.CAUTION, Risk.DANGER):
-            tk.Label(
-                legend, text=f"● {risk.label}", bg=theme.BACKGROUND_PANEL_COLOR,
-                fg=risk.color, font=theme.FONT_SMALL_BOLD,
-            ).pack(side=tk.LEFT, padx=(10, 0))
+        tk.Label(status_row, textvariable=self.count_text,
+                 bg=theme.BACKGROUND_PANEL_COLOR, fg=theme.ACCENT_COLOR,
+                 font=theme.FONT_UI_BOLD).pack(side=tk.RIGHT)
 
         # ---------- Тело: таблица + подробности ----------
         body = tk.Frame(self, bg=theme.BACKGROUND_COLOR)
@@ -339,6 +377,18 @@ class SmartCleanerTab(tk.Frame):
 
     # ==================== Фильтр ====================
 
+    def _filter_changed(self, *_):
+        if hasattr(self, "tree"):
+            self._populate()
+
+    def _reset_filters(self):
+        self.view.set(VIEWS[0])
+        self.minimum.set(next(iter(SIZE_FILTERS)))
+        self.filter_entry.delete(0, tk.END)
+        if self.focus_get() != self.filter_entry:
+            self._on_filter_focus_out()
+        self._populate()
+
     def _on_filter_focus_in(self, _event=None):
         if self.filter_var.get() == self._filter_placeholder:
             self.filter_entry.delete(0, tk.END)
@@ -356,6 +406,11 @@ class SmartCleanerTab(tk.Frame):
         if self.scanning:
             return
         self.cancel_event = threading.Event()
+        self.checked_orphans = self.include_orphans.get()
+        self.last_result = None
+        self.count_text.set("")
+        if self.view.get() == "Выбранные":
+            self.view.set(VIEWS[0])
         self._set_scanning(True, "Анализ дисков…")
         self._clear_tree()
         self.item_by_iid.clear()
@@ -371,6 +426,7 @@ class SmartCleanerTab(tk.Frame):
     def _scan_worker(self, scanner: Scanner) -> None:
         try:
             result = scanner.scan(
+                include_orphans=self.checked_orphans,
                 progress_cb=self._on_progress,
                 cancel_event=self.cancel_event,
             )
@@ -416,11 +472,9 @@ class SmartCleanerTab(tk.Frame):
             return
 
         self.status_var.set(
-            f"Готово за {result.duration:.1f} с · проверено правил: {result.rules_checked} · "
-            f"установленных программ: {result.installed_programs} · ошибок: {result.errors}"
+            f"Анализ за {result.duration:.1f} с · правил: {result.rules_checked} · ошибок: {result.errors}"
         )
-        if not result.items:
-            self.status_var.set("Мусор не найден — диск в хорошем состоянии.")
+
 
     def _on_scan_failed(self, message: str) -> None:
         self._set_scanning(False)
@@ -434,6 +488,11 @@ class SmartCleanerTab(tk.Frame):
 
     def _set_scanning(self, flag: bool, text: str | None = None) -> None:
         self.scanning = flag
+        self.orphan_check.configure(state=tk.DISABLED if flag else tk.NORMAL)
+        if not flag and self._status_job is not None:
+            self.after_cancel(self._status_job)
+            self._status_job = None
+            self._pending_status = None
         if flag:
             try:
                 self.progress.pack(side=tk.LEFT, padx=(12, 0))
@@ -452,7 +511,7 @@ class SmartCleanerTab(tk.Frame):
             except Exception:
                 pass
             self.scan_btn.configure(state=tk.NORMAL)
-            self.delete_btn.configure(state=tk.NORMAL)
+            self._update_count()
             self.cancel_btn.configure(state=tk.DISABLED)
 
     # ==================== Таблица ====================
@@ -466,22 +525,22 @@ class SmartCleanerTab(tk.Frame):
         self._clear_tree()
         self.item_by_iid.clear()
 
-        query = self.filter_var.get().strip().lower()
-        if query == self._filter_placeholder.lower():
+        if self._details_item is not None:
+            self._show_placeholder_details()
+        query = self.filter_var.get().strip().casefold()
+        if query == self._filter_placeholder.casefold():
             query = ""
-
+        view = self.view.get()
+        minimum = SIZE_FILTERS[self.minimum.get()]
         groups: dict[str, list[CleanableItem]] = {}
         for item in self.items:
-            if query and not (
-                query in item.name.lower()
-                or query in item.path.lower()
-                or query in item.category.lower()
-            ):
+            if not matches(item, query, view, minimum):
                 continue
             groups.setdefault(item.category, []).append(item)
 
         if not groups:
-            self._show_empty_state(query)
+            self._update_count()
+            self._show_empty_state(bool(query or view != VIEWS[0] or minimum))
             return
 
         for category in sorted(groups, key=lambda c: -sum(i.size for i in groups[c])):
@@ -506,13 +565,26 @@ class SmartCleanerTab(tk.Frame):
                     tags=tags,
                 )
 
-    def _show_empty_state(self, query: str) -> None:
-        if self.last_result is None:
+        self._update_count()
+
+    def _update_count(self):
+        selected = sum(item.selected for item in self.items)
+        hidden = selected - sum(item.selected for item in self.item_by_iid.values())
+        text = f"Показано {len(self.item_by_iid)} из {len(self.items)}" if self.items else ""
+        if hidden:
+            text += f" · скрыто выбранных: {hidden}"
+        self.count_text.set(text)
+        self.delete_btn.configure(state=tk.NORMAL if selected and not self.scanning else tk.DISABLED)
+
+    def _show_empty_state(self, filtered: bool) -> None:
+        if self.scanning and not self.last_result:
+            message = "Идёт анализ…"
+        elif self.last_result is None:
             message = "Нажмите «Анализ», чтобы начать поиск"
-        elif query:
+        elif filtered:
             message = "Ничего не найдено по фильтру"
         else:
-            message = "✨ Мусор не найден — всё чисто"
+            message = "По завершённым правилам ничего не найдено"
         self.tree.insert("", "end", iid="empty", text=message, tags=("empty",))
 
     @staticmethod
@@ -521,7 +593,10 @@ class SmartCleanerTab(tk.Frame):
         if not item.can_delete:
             return f"• {prefix}{item.name}"
         marker = "☑ " if item.selected else "☐ "
-        return f"{marker}{prefix}{item.name}"
+        label = item.name
+        if item.extra.get("rule_name") and not item.is_orphan:
+            label = f"{item.extra['rule_name']} · {item.name}"
+        return f"{marker}{prefix}{label}"
 
     def _on_tree_click(self, event):
         iid = self.tree.identify_row(event.y)
@@ -546,6 +621,8 @@ class SmartCleanerTab(tk.Frame):
         return "break"
 
     def _toggle_item(self, iid: str) -> None:
+        if self.scanning:
+            return
         item = self.item_by_iid.get(iid)
         if item is None:
             return
@@ -555,7 +632,11 @@ class SmartCleanerTab(tk.Frame):
             )
             return
         item.selected = not item.selected
-        self.tree.item(iid, text=self._item_text(item))
+        if self.view.get() == "Выбранные":
+            self._populate()
+        else:
+            self.tree.item(iid, text=self._item_text(item))
+            self._update_count()
         self._update_summary()
         if self._details_item is item:
             self._show_details(item)
@@ -607,11 +688,12 @@ class SmartCleanerTab(tk.Frame):
             tk.END,
             "Здесь появятся сведения о выбранном элементе:\n"
             "размер, уровень риска, описание и путь.\n\n"
-            "Как это работает:\n"
+            "Управление\n"
             "• «Анализ» ищет системный мусор и остатки удалённых программ.\n"
             "• Ничего не выбирается автоматически — отметьте вручную\n"
             "  или нажмите «Выбрать безопасное».\n"
-            "• Зелёные элементы безопасно удалять.\n"
+            "• Массовый выбор действует на результаты фильтра.\n"
+            "• «Снять выбор» убирает все отметки.\n"
             "• Жёлтые — проверьте содержимое перед удалением.\n"
             "• Красные — только для информации.\n"
             "• 🔒 — может потребоваться запуск от администратора.\n",
@@ -696,12 +778,17 @@ class SmartCleanerTab(tk.Frame):
     # ==================== Действия ====================
 
     def select_safe(self) -> None:
-        for item in self.items:
-            item.selected = item.can_delete and item.risk is Risk.SAFE
+        if self.scanning:
+            return
+        for item in self.item_by_iid.values():
+            if item.can_delete and item.risk is Risk.SAFE:
+                item.selected = True
         self._populate()
         self._update_summary()
 
     def clear_selection(self) -> None:
+        if self.scanning:
+            return
         for item in self.items:
             item.selected = False
         self._populate()
@@ -723,6 +810,65 @@ class SmartCleanerTab(tk.Frame):
         except tk.TclError:
             pass
 
+    def _confirm_cleanup(self, selected: list[CleanableItem], recycle: bool) -> bool:
+        window = tk.Toplevel(self)
+        window.title("Проверка перед очисткой")
+        window.transient(self.winfo_toplevel())
+        window.configure(bg=theme.BACKGROUND_PANEL_COLOR, padx=16, pady=14)
+        window.minsize(580, 340)
+        visible = {id(item) for item in self.item_by_iid.values()}
+        hidden = sum(id(item) not in visible for item in selected)
+        caution = sum(item.risk is Risk.CAUTION for item in selected)
+        size = _human(sum(item.size for item in selected))
+        summary = f"Выбрано: {len(selected)} · {size}   |   Требуют проверки: {caution}"
+        if hidden:
+            summary += f"   |   Скрыто фильтром: {hidden}"
+        tk.Label(window, text=summary, font=theme.FONT_SUBTITLE,
+                 bg=theme.BACKGROUND_PANEL_COLOR, fg=theme.TEXT_COLOR_MAIN).pack(anchor="w")
+
+        footer = tk.Frame(window, bg=theme.BACKGROUND_PANEL_COLOR)
+        footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(12, 0))
+        confirmed = False
+
+        def confirm():
+            nonlocal confirmed
+            confirmed = True
+            window.destroy()
+
+        ui_kit.make_button(footer, "В корзину" if recycle else "Удалить навсегда",
+                           confirm, "danger").pack(side=tk.RIGHT)
+        cancel = ui_kit.make_button(footer, "Отмена", window.destroy)
+        cancel.pack(side=tk.RIGHT, padx=8)
+        tk.Label(footer, text="Проверьте пути перед очисткой." if recycle else
+                 "Восстановить из корзины будет нельзя.",
+                 bg=theme.BACKGROUND_PANEL_COLOR, fg=theme.WARNING_COLOR,
+                 font=theme.FONT_UI).pack(side=tk.LEFT)
+
+        body = tk.Frame(window, bg=theme.BACKGROUND_PANEL_COLOR)
+        body.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
+        listing = tk.Text(body, width=86, height=18, wrap=tk.CHAR,
+                          bg=theme.BACKGROUND_COLOR, fg=theme.TEXT_COLOR_MAIN,
+                          relief=tk.FLAT, padx=10, pady=8, font=theme.FONT_MONO)
+        scroll = ttk.Scrollbar(body, command=listing.yview)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        listing.configure(yscrollcommand=scroll.set)
+        listing.pack(fill=tk.BOTH, expand=True)
+        listing.tag_configure("warn", foreground=theme.WARNING_COLOR)
+        listing.tag_configure("normal", foreground=theme.ACCENT_COLOR)
+        for item in sorted(selected, key=lambda i: (id(i) in visible, i.risk is Risk.SAFE)):
+            label = "Содержимое папки" if item.contents_only else "Целиком"
+            if id(item) not in visible:
+                label += " · скрыто фильтром"
+            listing.insert(tk.END, f"{item.risk.label} · {label} · {_human(item.size)}\n",
+                           "warn" if item.risk is Risk.CAUTION else "normal")
+            listing.insert(tk.END, item.path + "\n\n")
+        listing.configure(state=tk.DISABLED)
+        window.bind("<Escape>", lambda event: window.destroy())
+        window.grab_set()
+        cancel.focus_set()
+        self.wait_window(window)
+        return confirmed
+
     def delete_selected(self) -> None:
         if self.scanning:
             return
@@ -731,33 +877,12 @@ class SmartCleanerTab(tk.Frame):
             messagebox.showinfo(
                 "Умная очистка",
                 "Ничего не выбрано. Отметьте элементы галочками или нажмите "
-                "«Безопасное».",
+                "«Выбрать безопасное».",
             )
             return
 
-        total = sum(item.size for item in selected)
-        safe_count = sum(1 for item in selected if item.risk is Risk.SAFE)
-        caution_count = sum(1 for item in selected if item.risk is Risk.CAUTION)
         recycle = self.recycle_var.get()
-
-        lines = [
-            f"Элементов: {len(selected)} · всего {_human(total)}",
-            f"Безопасных: {safe_count} · осторожных: {caution_count}",
-            "",
-        ]
-        if caution_count:
-            lines.append(
-                "Среди выбранного есть элементы «Осторожно» — "
-                "проверьте их перед удалением."
-            )
-        if recycle:
-            lines.append("Удаление можно отменить из корзины.")
-        else:
-            lines.append(
-                "ВНИМАНИЕ: удаление безвозвратное, отменить его нельзя."
-            )
-
-        if not messagebox.askyesno("Подтверждение удаления", "\n".join(lines)):
+        if not self._confirm_cleanup(selected, recycle):
             return
 
         self.cancel_event = threading.Event()
@@ -766,6 +891,7 @@ class SmartCleanerTab(tk.Frame):
         def worker():
             outcome = delete_items(
                 selected, use_recycle_bin=recycle, cancel_event=self.cancel_event,
+                progress_cb=lambda i, n, name: self._on_progress(f"Очистка {i}/{n} · {name[:45]}"),
             )
             try:
                 self.after(0, lambda: self._on_delete_done(outcome, recycle))
@@ -839,7 +965,10 @@ class SmartCleanerTab(tk.Frame):
                 self.card_total.set("0 Б", "элементов нет")
                 self.card_safe.set("0 Б", "можно удалить")
                 self.card_selected.set("0 Б", "0 выбрано")
-                self.card_orphans.set("0", "остатков программ")
+                if self.checked_orphans:
+                    self.card_orphans.set("0", "остатков программ")
+                else:
+                    self.card_orphans.set("—", "поиск отключён")
             return
 
         total = sum(item.size for item in self.items)
@@ -854,4 +983,7 @@ class SmartCleanerTab(tk.Frame):
         self.card_total.set(_human(total), f"{len(self.items)} элементов")
         self.card_safe.set(_human(safe), "можно удалить")
         self.card_selected.set(_human(selected), f"{selected_count} выбрано")
-        self.card_orphans.set(str(orphans), "остатков программ")
+        if self.checked_orphans:
+            self.card_orphans.set(str(orphans), "остатков программ")
+        else:
+            self.card_orphans.set("—", "поиск отключён")

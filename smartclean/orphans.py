@@ -142,6 +142,8 @@ def find_orphans(
                     pass
 
             size = fsutil.measure_path(entry.path, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return items
             if size < min_size:
                 continue
 

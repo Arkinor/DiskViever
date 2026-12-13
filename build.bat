@@ -21,7 +21,6 @@ if not exist "%PY%" goto fail
 "%PY%" -m PyInstaller --clean --noconfirm --onefile --windowed ^
     --name DiskViever --specpath build --icon "%CD%\assets\disk.ico" ^
     --add-data "%CD%\assets\disk.ico;assets" ^
-    --hidden-import matplotlib.backends.backend_tkagg ^
     --collect-submodules send2trash "%CD%\main.py" || goto fail
 
 "%PY%" -c "from PyInstaller.archive.readers import CArchiveReader; exe=CArchiveReader('dist/DiskViever.exe'); assert 'tkinter' in exe.open_embedded_archive('PYZ.pyz').toc, 'Missing tkinter'" || goto fail

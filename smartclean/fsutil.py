@@ -3,13 +3,26 @@
 from __future__ import annotations
 
 import os
+import stat
 import threading
 import time
 
 
+def is_link(target: str | os.DirEntry) -> bool:
+    """Пропускаем ссылки, junction и недоступные для проверки пути."""
+    try:
+        info = (target.stat(follow_symlinks=False) if isinstance(target, os.DirEntry)
+                else os.lstat(target))
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def measure_path(path: str, cancel_event: threading.Event | None = None) -> int:
     """Считает суммарный размер файла или каталога (без разыменования ссылок)."""
-    if not path:
+    if not path or is_link(path):
         return 0
     try:
         if os.path.isfile(path):
@@ -26,7 +39,11 @@ def measure_path(path: str, cancel_event: threading.Event | None = None) -> int:
         try:
             with os.scandir(current) as iterator:
                 for entry in iterator:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return total
                     try:
+                        if is_link(entry):
+                            continue
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
                         else:
@@ -147,13 +164,3 @@ def remove_path(path: str, use_recycle_bin: bool = True) -> None:
         except PermissionError:
             os.chmod(path, 0o700)
             os.remove(path)
-
-
-def iter_children(path: str):
-    """Безопасно перечисляет непосредственных потомков каталога."""
-    try:
-        with os.scandir(path) as iterator:
-            for entry in iterator:
-                yield entry.path
-    except OSError:
-        return

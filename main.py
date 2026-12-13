@@ -4,12 +4,12 @@ import math
 import os
 import platform
 import queue
-import stat
 import subprocess
 import threading
 import time
 import tkinter as tk
 from datetime import datetime
+from pathlib import Path
 from tkinter import filedialog, ttk
 
 import matplotlib
@@ -21,6 +21,7 @@ from matplotlib.figure import Figure
 
 import theme
 import ui_kit
+from smartclean.fsutil import is_link
 from smartclean.ui_tab import SmartCleanerTab
 
 matplotlib.use("TkAgg")
@@ -102,20 +103,6 @@ def lighten_color(hex_color, factor=0.35):
     return f"#{red:02x}{green:02x}{blue:02x}"
 
 
-def _is_reparse_point(entry):
-    """Проверяет, что каталог — ссылка/точка повторной обработки (Windows)."""
-    try:
-        if entry.is_symlink():
-            return True
-    except OSError:
-        return False
-    try:
-        attrs = entry.stat(follow_symlinks=False).st_file_attributes
-    except (OSError, AttributeError):
-        return False
-    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
-
-
 def get_directory_size(path, cache, progress_cb=None, cancel_event=None):
     """Рекурсивно считает размер каталога с защитой от symlink-петель.
 
@@ -129,7 +116,8 @@ def get_directory_size(path, cache, progress_cb=None, cancel_event=None):
     total_size = 0
     file_count = 0
     stack = [path]
-    visited = {os.path.realpath(path)}
+    if is_link(path):
+        return 0
     last_progress = 0.0
 
     while stack:
@@ -151,13 +139,8 @@ def get_directory_size(path, cache, progress_cb=None, cancel_event=None):
                         return None
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            # realpath нужен только для ссылок/точек повторной
-                            # обработки: для обычных каталогов он сильно тормозит.
-                            if _is_reparse_point(entry):
-                                real_path = os.path.realpath(entry.path)
-                                if real_path in visited:
-                                    continue
-                                visited.add(real_path)
+                            if is_link(entry):
+                                continue
                             stack.append(entry.path)
                         else:
                             total_size += entry.stat(follow_symlinks=False).st_size
@@ -245,7 +228,7 @@ def reveal_in_os(filepath):
 class DiskVisualizer(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("DiskViever — умный визуализатор дисков")
+        self.title("DiskViever — Анализ дискового пространства")
 
         try:
             self.state("zoomed")
@@ -254,6 +237,10 @@ class DiskVisualizer(tk.Tk):
                 self.attributes("-zoomed", True)
             except tk.TclError:
                 self.attributes("-fullscreen", True)
+
+        icon = Path(__file__).with_name("assets") / "disk.ico"
+        if os.name == "nt" and icon.is_file():
+            self.iconbitmap(default=str(icon))
 
         self.minsize(1000, 700)
         self.configure(bg=BACKGROUND_COLOR)
@@ -328,16 +315,16 @@ class DiskVisualizer(tk.Tk):
         self.notebook.pack(fill=tk.BOTH, expand=True)
 
         self.viz_frame = tk.Frame(self.notebook, bg=BACKGROUND_COLOR)
-        self.notebook.add(self.viz_frame, text="  📊 Визуализатор  ")
+        self.notebook.add(self.viz_frame, text="  Диски  ")
 
         self.cleaner_tab = SmartCleanerTab(self.notebook)
-        self.notebook.add(self.cleaner_tab, text="  🧹 Умная очистка  ")
+        self.notebook.add(self.cleaner_tab, text="  Очистка  ")
 
         self.create_ui()
         self.load_disks_async()
 
         self.viz_frame.bind("<Configure>", self.on_resize)
-        self.bind("<Escape>", lambda event: self.go_home())
+        self.bind("<Escape>", lambda e: self._shortcut(self.go_home))
 
         self._auto_job = self.after(AUTO_REFRESH_INTERVAL_MS, self._auto_refresh_tick)
 
@@ -386,7 +373,7 @@ class DiskVisualizer(tk.Tk):
         self.back_btn.pack(side=tk.LEFT)
 
         self.home_btn = ui_kit.make_button(
-            nav_row, "🏠 Домой", self.go_home, "secondary",
+            nav_row, "Домой", self.go_home, "secondary",
         )
         self.home_btn.pack(side=tk.LEFT, padx=(8, 0))
 
@@ -397,7 +384,7 @@ class DiskVisualizer(tk.Tk):
         search_frame.pack(side=tk.RIGHT)
 
         tk.Label(
-            search_frame, text="🔍", bg=BACKGROUND_PANEL_COLOR_2,
+            search_frame, text="Поиск", bg=BACKGROUND_PANEL_COLOR_2,
             fg=TEXT_COLOR_DIM, font=theme.FONT_UI,
         ).pack(side=tk.LEFT, padx=(8, 2))
 
@@ -439,7 +426,7 @@ class DiskVisualizer(tk.Tk):
             font=theme.FONT_SMALL,
         ).pack(side=tk.RIGHT, padx=(0, 12))
 
-        self.path_var = tk.StringVar(value="🖥  Мои диски")
+        self.path_var = tk.StringVar(value="Мои диски")
         tk.Label(
             nav_row, textvariable=self.path_var,
             bg=BACKGROUND_PANEL_COLOR, fg=TEXT_COLOR_MAIN,
@@ -454,7 +441,7 @@ class DiskVisualizer(tk.Tk):
         right_actions.pack(side=tk.RIGHT)
 
         self.view_btn = ui_kit.make_button(
-            right_actions, "↔ Вид", self.toggle_view_mode, "secondary",
+            right_actions, "Сменить вид", self.toggle_view_mode, "secondary",
         )
         self.view_btn.pack(side=tk.LEFT, padx=(0, 8))
 
@@ -463,11 +450,11 @@ class DiskVisualizer(tk.Tk):
         ).pack(side=tk.LEFT, padx=(0, 8))
 
         ui_kit.make_button(
-            right_actions, "🏆 Топ-100", self.show_top_files_window, "secondary",
+            right_actions, "Крупные файлы", self.show_top_files_window, "secondary",
         ).pack(side=tk.LEFT, padx=(0, 8))
 
         ui_kit.make_button(
-            right_actions, "📂 Проводник", self.reveal_current_in_os, "secondary",
+            right_actions, "Проводник", self.reveal_current_in_os, "secondary",
         ).pack(side=tk.LEFT, padx=(0, 8))
 
         self.refresh_btn = ui_kit.make_button(
@@ -476,11 +463,12 @@ class DiskVisualizer(tk.Tk):
         self.refresh_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         ui_kit.make_button(
-            right_actions, "💾 Экспорт", self.export_to_csv, "primary",
+            right_actions, "Экспорт CSV", self.export_to_csv, "primary",
         ).pack(side=tk.LEFT)
 
         # Привязка F5
-        self.bind("<F5>", lambda e: self.refresh_disks())
+        self.bind("<F5>", lambda e: self._shortcut(self.refresh_disks))
+        self.bind("<Control-f>", lambda e: self._shortcut(self._focus_search))
 
         # --- Figure ---
         self.figure = Figure(figsize=(10, 7), dpi=100, facecolor=BACKGROUND_COLOR)
@@ -497,7 +485,7 @@ class DiskVisualizer(tk.Tk):
         widget.bind("<MouseWheel>", self.on_mouse_wheel)
         widget.bind("<Button-4>", self.on_mouse_wheel)
         widget.bind("<Button-5>", self.on_mouse_wheel)
-        widget.bind("<Escape>", lambda event: self.go_home())
+
 
         # ---------- Нижняя панель: статус ----------
         bottom_panel = tk.Frame(
@@ -539,6 +527,14 @@ class DiskVisualizer(tk.Tk):
         self._update_nav_buttons()
 
     # ==================== Поиск и режим ====================
+
+    def _shortcut(self, action):
+        if self.notebook.select() == str(self.viz_frame):
+            action()
+
+    def _focus_search(self):
+        self.search_entry.focus_set()
+        self.search_entry.selection_range(0, tk.END)
 
     def _on_search_focus_in(self, _event=None):
         if self.search_entry.get() == self._search_placeholder:
@@ -709,34 +705,17 @@ class DiskVisualizer(tk.Tk):
             self.load_disks_async()
             return
 
-        self._scan_cancel.set()
-        cancel_event = threading.Event()
-        self._scan_cancel = cancel_event
-
-        path = self.current_path
-        self.scan_token += 1
-        token = self.scan_token
-        self.start_busy(f"Обновление {path}…")
-
-        def worker():
-            items = self.scan_directory(path, cancel_event=cancel_event)
-            if cancel_event.is_set():
-                return
-            self.after(
-                0,
-                lambda: self._on_directory_scanned(token, path, items, push_history=False),
-            )
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_directory_scan(self.current_path, push_history=False)
 
     def invalidate_cache(self, prefix):
         """Удаляет из кэша размеры для указанного каталога и всех вложенных."""
         if not prefix:
             self.size_cache.clear()
             return
-        norm_prefix = os.path.normcase(prefix)
+        norm_prefix = os.path.normcase(os.path.normpath(prefix))
         for key in list(self.size_cache.keys()):
-            if os.path.normcase(key).startswith(norm_prefix):
+            normalized = os.path.normcase(os.path.normpath(key))
+            if normalized == norm_prefix or normalized.startswith(os.path.join(norm_prefix, "")):
                 self.size_cache.pop(key, None)
 
     def _on_disks_loaded(self, token, disks):
@@ -753,7 +732,7 @@ class DiskVisualizer(tk.Tk):
         self._current_dir_mtime = None
         self.current_items = list(disks)
         self.apply_filter()
-        self.path_var.set("🖥  Мои диски")
+        self.path_var.set("Мои диски")
         self._update_nav_buttons()
         total_size = sum(size for _, size in disks)
         self.status_var.set(
@@ -1543,13 +1522,13 @@ class DiskVisualizer(tk.Tk):
             display_name = item_name.rstrip(os.sep)
 
             self.context_menu.add_command(
-                label=f"📄 {display_name[:40]}", state=tk.DISABLED,
+                label=f"{display_name[:40]}", state=tk.DISABLED,
             )
             self.context_menu.add_separator()
 
             if is_dir:
                 self.context_menu.add_command(
-                    label="📂 Открыть каталог",
+                    label="Открыть каталог",
                     command=lambda n=item_name: self.navigate_to_item(n),
                 )
 
@@ -1559,17 +1538,17 @@ class DiskVisualizer(tk.Tk):
                 full_path = os.path.join(self.current_path, item_name.rstrip(os.sep))
 
             self.context_menu.add_command(
-                label="📂 Показать в проводнике",
+                label="Показать в проводнике",
                 command=lambda p=full_path: reveal_in_os(p),
             )
             self.context_menu.add_command(
-                label="📋 Копировать путь",
+                label="Копировать путь",
                 command=lambda p=full_path: self.clipboard_set(p),
             )
             self.context_menu.add_separator()
 
         self.context_menu.add_command(label="⬅ Назад", command=self.go_back)
-        self.context_menu.add_command(label="🏠 Домой", command=self.go_home)
+        self.context_menu.add_command(label="Домой", command=self.go_home)
 
         x_root = self.winfo_pointerx()
         y_root = self.winfo_pointery()
@@ -1874,15 +1853,18 @@ class DiskVisualizer(tk.Tk):
         if cancel_event is not None and cancel_event.is_set():
             return results
         try:
-            entries = list(os.scandir(path))
+            with os.scandir(path) as iterator:
+                entries = list(iterator)
         except OSError:
-            return results
+            return None
 
         for entry in entries:
             if cancel_event is not None and cancel_event.is_set():
                 return results
             try:
                 if entry.is_dir(follow_symlinks=False):
+                    if is_link(entry):
+                        continue
                     size = get_directory_size(
                         entry.path, self.size_cache, progress_cb, cancel_event,
                     )
@@ -1902,8 +1884,15 @@ class DiskVisualizer(tk.Tk):
         if token != self.scan_token:
             return
 
+        if items is None:
+            self.stop_busy(f"Не удалось прочитать папку {path}. Проверьте путь и права доступа.")
+            return
+        if not push_history and self.history and self.history[-1] == path:
+            self.history.pop()
         if push_history:
             self.history.append(self.current_path)
+        if path != self.current_path:
+            self._reset_search_placeholder()
         self.current_path = path
         try:
             self._current_dir_mtime = os.stat(path).st_mtime
@@ -1913,7 +1902,7 @@ class DiskVisualizer(tk.Tk):
         self.explorer_offset = 0
         self.hover_index = None
         self.apply_filter()
-        self.path_var.set(f"📁  {path}")
+        self.path_var.set(f"{path}")
         total_size = sum(s for _, s in items)
         self.stop_busy(
             f"Элементов: {len(items)} | Всего: {get_readable_size(total_size)}"
@@ -1925,7 +1914,7 @@ class DiskVisualizer(tk.Tk):
         if not self.history:
             self.status_var.set("Это верхний уровень.")
             return
-        prev = self.history.pop()
+        prev = self.history[-1]
         if prev is None:
             self.load_disks_async()
             return
@@ -1934,7 +1923,7 @@ class DiskVisualizer(tk.Tk):
         self._start_directory_scan(prev, push_history=False)
 
     def go_home(self):
-        if self.current_path is None:
+        if self.current_path is None and not self.busy:
             self.status_var.set("Это верхний уровень.")
             return
         self.history.clear()
@@ -2024,7 +2013,7 @@ class DiskVisualizer(tk.Tk):
 
         tk.Label(
             progress_win,
-            text=f"🏆 Поиск топ-{top_n} самых больших файлов на всём ПК",
+            text=f"Поиск топ-{top_n} самых больших файлов на всём ПК",
             bg=BACKGROUND_PANEL_COLOR, fg=ACCENT_COLOR,
             font=("Segoe UI", 11, "bold"),
         ).pack(pady=(16, 6))
@@ -2095,7 +2084,12 @@ class DiskVisualizer(tk.Tk):
                                 dirnames[:] = []
                                 continue
 
+                        if os.name == "nt":
+                            dirnames[:] = [name for name in dirnames
+                                           if not is_link(os.path.join(dirpath, name))]
                         for filename in filenames:
+                            if cancel_flag["cancelled"]:
+                                return
                             filepath = os.path.join(dirpath, filename)
                             try:
                                 size = os.path.getsize(filepath)
@@ -2104,13 +2098,11 @@ class DiskVisualizer(tk.Tk):
                             if size <= 0:
                                 continue
 
-                            top_files.append((size, filepath))
+                            if len(top_files) < top_n:
+                                heapq.heappush(top_files, (size, filepath))
+                            elif size > top_files[0][0]:
+                                heapq.heapreplace(top_files, (size, filepath))
                             scanned += 1
-
-                            # Периодически чистим
-                            if len(top_files) > top_n * 4:
-                                top_files.sort(key=lambda x: x[0], reverse=True)
-                                del top_files[top_n:]
 
                             if scanned - last_update[0] >= 3000:
                                 last_update[0] = scanned
@@ -2126,9 +2118,10 @@ class DiskVisualizer(tk.Tk):
 
                 # Финальная сортировка
                 top_files.sort(key=lambda x: x[0], reverse=True)
-                top_files = top_files[:top_n]
 
                 def finish():
+                    if cancel_flag["cancelled"]:
+                        return
                     try:
                         progress_bar.stop()
                         progress_win.destroy()
@@ -2173,7 +2166,7 @@ class DiskVisualizer(tk.Tk):
         header.pack(fill=tk.X, padx=12, pady=(12, 6))
 
         tk.Label(
-            header, text=f"🏆 Топ-{top_n} самых больших файлов ({root_path})",
+            header, text=f"Топ-{top_n} самых больших файлов ({root_path})",
             bg=BACKGROUND_PANEL_COLOR, fg=ACCENT_COLOR,
             font=("Segoe UI", 12, "bold"),
         ).pack(side=tk.LEFT)
@@ -2272,11 +2265,11 @@ class DiskVisualizer(tk.Tk):
                         activeforeground=BACKGROUND_COLOR,
                     )
                     menu.add_command(
-                        label="📂 Показать в проводнике",
+                        label="Показать в проводнике",
                         command=lambda p=filepath: reveal_in_os(p),
                     )
                     menu.add_command(
-                        label="📋 Копировать путь",
+                        label="Копировать путь",
                         command=lambda p=filepath: self.clipboard_set(p),
                     )
                     try:

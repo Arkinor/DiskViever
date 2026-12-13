@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from .models import CleanableItem, Risk
 @dataclass
 class DeleteOutcome:
     deleted: int = 0
+    partial: int = 0
     freed: int = 0
     failed: list[tuple[str, str]] = field(default_factory=list)
     skipped: int = 0
@@ -36,6 +38,7 @@ def _protected_paths() -> set[str]:
     windir = env.get("SystemRoot", r"C:\Windows")
 
     paths = {
+        getattr(sys, "_MEIPASS", ""),
         windir,
         os.path.join(windir, "System32"),
         os.path.join(windir, "SysWOW64"),
@@ -74,7 +77,7 @@ def _is_protected(path: str) -> bool:
         return True
     normalized = os.path.normcase(os.path.abspath(path)).rstrip("\\/")
     # Корень диска: "c:", "d:" и т.п.
-    if len(normalized) <= 2:
+    if not os.path.splitdrive(normalized)[1] or len(normalized) <= 2:
         return True
     return normalized in _protected_paths()
 
@@ -130,36 +133,55 @@ def delete_items(
         if _is_protected(item.path):
             outcome.skipped += 1
             continue
-        if not os.path.exists(item.path):
+        if fsutil.is_link(item.path) or (item.contents_only and not os.path.isdir(item.path)):
             outcome.skipped += 1
             continue
 
+        freed = 0
+        removed = 0
+        complete = True
         try:
-            if item.contents_only and os.path.isdir(item.path):
-                freed = 0
-                for child in list(fsutil.iter_children(item.path)):
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    child_size = fsutil.measure_path(child)
-                    fsutil.remove_path(child, use_recycle_bin=use_recycle_bin)
-                    freed += child_size
-                outcome.freed += freed
+            targets = os.listdir(item.path) if item.contents_only else [item.path]
+        except OSError as error:
+            outcome.failed.append((item.path, str(error)))
+            continue
+
+        for name in targets:
+            if cancel_event is not None and cancel_event.is_set():
+                complete = False
+                break
+            target = os.path.join(item.path, name) if item.contents_only else name
+            if _is_protected(target) or fsutil.is_link(target):
+                outcome.skipped += 1
+                complete = False
+                continue
+            try:
+                size = fsutil.measure_path(target, cancel_event)
+                if cancel_event is not None and cancel_event.is_set():
+                    complete = False
+                    break
+                fsutil.remove_path(target, use_recycle_bin=use_recycle_bin)
+            except Exception as error:
+                outcome.failed.append((target, str(error)))
+                complete = False
+                continue
+            freed += size
+            removed += 1
+
+        if removed:
+            outcome.freed += freed
+            if complete:
                 outcome.deleted += 1
             else:
-                freed = fsutil.measure_path(item.path)
-                fsutil.remove_path(item.path, use_recycle_bin=use_recycle_bin)
-                outcome.freed += freed
-                outcome.deleted += 1
-
+                outcome.partial += 1
             log_records.append({
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "path": item.path,
                 "size": freed,
+                "partial": not complete,
                 "rule": item.rule_id,
                 "recycle_bin": use_recycle_bin,
             })
-        except Exception as error:  # noqa: BLE001 — нужен текст любой ошибки
-            outcome.failed.append((item.path, str(error)))
 
     _write_log(log_records)
     return outcome

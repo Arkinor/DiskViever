@@ -106,11 +106,9 @@ class Scanner:
                 if fsutil.age_days(target) < rule.min_age_days:
                     continue
 
-            if rule.contents_only and not is_file:
-                size = self._measure_contents(target, cancel_event)
-            else:
-                size = fsutil.measure_path(target, cancel_event)
-
+            size = fsutil.measure_path(target, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if size <= 0:
                 continue
 
@@ -142,13 +140,3 @@ class Scanner:
                 },
             ))
         return results
-
-    @staticmethod
-    def _measure_contents(
-        path: str,
-        cancel_event: threading.Event | None,
-    ) -> int:
-        total = 0
-        for child in fsutil.iter_children(path):
-            total += fsutil.measure_path(child, cancel_event)
-        return total

@@ -79,7 +79,7 @@ class SmartCleanerTab(tk.Frame):
         title_box.pack(side=tk.LEFT)
 
         tk.Label(
-            title_box, text="🧹 Умная очистка",
+            title_box, text="Умная очистка",
             bg=theme.BACKGROUND_PANEL_COLOR, fg=theme.ACCENT_COLOR,
             font=theme.FONT_TITLE,
         ).pack(anchor="w")
@@ -115,7 +115,7 @@ class SmartCleanerTab(tk.Frame):
         actions.pack(fill=tk.X, padx=16, pady=(0, 8))
 
         self.scan_btn = ui_kit.make_button(
-            actions, "🔍 Анализ", self.start_scan, "primary",
+            actions, "Анализ", self.start_scan, "primary",
         )
         self.scan_btn.pack(side=tk.LEFT)
 
@@ -141,7 +141,7 @@ class SmartCleanerTab(tk.Frame):
         )
 
         self.delete_btn = ui_kit.make_button(
-            actions, "🗑 Удалить", self.delete_selected, "danger",
+            actions, "Удалить", self.delete_selected, "danger",
         )
         self.delete_btn.pack(side=tk.LEFT)
 
@@ -166,7 +166,7 @@ class SmartCleanerTab(tk.Frame):
         filter_frame.pack(side=tk.RIGHT, padx=(0, 6))
 
         tk.Label(
-            filter_frame, text="🔎", bg=theme.BACKGROUND_PANEL_COLOR_2,
+            filter_frame, text="Поиск", bg=theme.BACKGROUND_PANEL_COLOR_2,
             fg=theme.TEXT_COLOR_DIM, font=theme.FONT_UI,
         ).pack(side=tk.LEFT, padx=(8, 2))
 
@@ -271,12 +271,12 @@ class SmartCleanerTab(tk.Frame):
         details_actions.pack(fill=tk.X, padx=12, pady=(0, 10), side=tk.BOTTOM)
 
         self._details_open_btn = ui_kit.make_button(
-            details_actions, "📂 Открыть", self._details_open, "secondary",
+            details_actions, "Открыть", self._details_open, "secondary",
         )
         self._details_open_btn.pack(side=tk.LEFT)
 
         self._details_copy_btn = ui_kit.make_button(
-            details_actions, "📋 Путь", self._details_copy, "secondary",
+            details_actions, "Путь", self._details_copy, "secondary",
         )
         self._details_copy_btn.pack(side=tk.LEFT, padx=(8, 0))
 
@@ -490,7 +490,7 @@ class SmartCleanerTab(tk.Frame):
             cat_iid = f"cat::{category}"
             self.tree.insert(
                 "", "end", iid=cat_iid,
-                text=f"📁 {category}  ({len(group)})",
+                text=f"{category}  ({len(group)})",
                 values=(_human(total), ""), open=True, tags=("category",),
             )
             for index, item in enumerate(group):
@@ -581,9 +581,9 @@ class SmartCleanerTab(tk.Frame):
             fg=theme.TEXT_COLOR_MAIN, activebackground=theme.ACCENT_COLOR,
             activeforeground=theme.BACKGROUND_COLOR, font=theme.FONT_UI,
         )
-        menu.add_command(label="📂 Открыть в проводнике",
+        menu.add_command(label="Открыть в проводнике",
                          command=lambda: _reveal(item.path))
-        menu.add_command(label="📋 Копировать путь",
+        menu.add_command(label="Копировать путь",
                          command=lambda: self._copy_path(item.path))
         menu.add_separator()
         menu.add_command(
@@ -760,25 +760,32 @@ class SmartCleanerTab(tk.Frame):
         if not messagebox.askyesno("Подтверждение удаления", "\n".join(lines)):
             return
 
+        self.cancel_event = threading.Event()
         self._set_scanning(True, "Удаление…")
 
         def worker():
             outcome = delete_items(
-                selected, use_recycle_bin=self.recycle_var.get(),
+                selected, use_recycle_bin=recycle, cancel_event=self.cancel_event,
             )
             try:
-                self.after(0, lambda: self._on_delete_done(outcome))
+                self.after(0, lambda: self._on_delete_done(outcome, recycle))
             except tk.TclError:
                 pass
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_delete_done(self, outcome) -> None:
+    def _on_delete_done(self, outcome, recycle) -> None:
         self._set_scanning(False)
         lines = [
             f"Удалено элементов: {outcome.deleted}",
-            f"Освобождено: {_human(outcome.freed)}",
+            f"Объём: {_human(outcome.freed)}",
         ]
+        if recycle:
+            lines.append("Для освобождения места очистите корзину.")
+        if self.cancel_event.is_set():
+            lines.insert(0, "Операция остановлена.")
+        if outcome.partial:
+            lines.append(f"Частично очищено папок: {outcome.partial}")
         if outcome.skipped:
             lines.append(f"Пропущено: {outcome.skipped}")
         if outcome.failed:

@@ -81,7 +81,7 @@ def _registry_programs() -> list[InstalledProgram]:
     return programs
 
 
-def _steam_libraries() -> list[str]:
+def steam_libraries() -> list[str]:
     if platform.system() != "Windows":
         return []
     try:
@@ -110,7 +110,7 @@ def _steam_libraries() -> list[str]:
 
 def _steam_programs() -> list[InstalledProgram]:
     programs: list[InstalledProgram] = []
-    for library in _steam_libraries():
+    for library in steam_libraries():
         common = os.path.join(library, "steamapps", "common")
         try:
             for entry in os.scandir(common):
@@ -229,7 +229,7 @@ def _start_menu_programs() -> list[InstalledProgram]:
     return programs
 
 
-def _drive_program_folders() -> list[InstalledProgram]:
+def program_roots() -> list[str]:
     """Сканирует каталоги программ на всех локальных дисках.
 
     Это ловит портативные игры/приложения и установки, которых нет в реестре.
@@ -264,8 +264,12 @@ def _drive_program_folders() -> list[InstalledProgram]:
             if os.path.isdir(path):
                 candidate_dirs.append(path)
 
+    return candidate_dirs
+
+
+def _drive_program_folders() -> list[InstalledProgram]:
     programs: list[InstalledProgram] = []
-    for root in candidate_dirs:
+    for root in program_roots():
         try:
             for entry in os.scandir(root):
                 if entry.is_dir(follow_symlinks=False):

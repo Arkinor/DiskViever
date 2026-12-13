@@ -16,6 +16,7 @@ import ui_kit
 from .actions import delete_items
 from .models import CleanableItem, Risk, ScanResult
 from .scanner import Scanner
+from .traces import TraceQuery, TraceScanner
 
 
 SIZE_FILTERS = {"Любой размер": 0, "От 10 МБ": 10 << 20, "От 100 МБ": 100 << 20, "От 1 ГБ": 1 << 30}
@@ -86,6 +87,8 @@ class SmartCleanerTab(tk.Frame):
         self.include_orphans = tk.BooleanVar(value=True)
         self.count_text = tk.StringVar()
         self.checked_orphans = True
+        self.trace_query = None
+        self.previous_query = None
 
         self._build_ui()
 
@@ -112,10 +115,15 @@ class SmartCleanerTab(tk.Frame):
         ).pack(anchor="w")
         tk.Label(
             title_box,
-            text="Системный мусор и остатки удалённых программ",
+            text="Кэш, настройки и сохранения",
             bg=theme.BACKGROUND_PANEL_COLOR, fg=theme.TEXT_COLOR_DIM,
             font=theme.FONT_SMALL,
         ).pack(anchor="w", pady=(2, 0))
+
+        self.trace_btn = ui_kit.make_button(
+            top_row, "Найти следы игры или программы", self._ask_trace, "secondary",
+        )
+        self.trace_btn.pack(side=tk.LEFT, padx=(16, 0))
 
         cards = tk.Frame(top_row, bg=theme.BACKGROUND_PANEL_COLOR)
         cards.pack(side=tk.RIGHT)
@@ -155,9 +163,10 @@ class SmartCleanerTab(tk.Frame):
             side=tk.LEFT, fill=tk.Y, padx=10, pady=4,
         )
 
-        ui_kit.make_button(
+        self.safe_btn = ui_kit.make_button(
             actions, "Выбрать безопасное", self.select_safe, "ghost",
-        ).pack(side=tk.LEFT)
+        )
+        self.safe_btn.pack(side=tk.LEFT)
 
         ui_kit.make_button(
             actions, "Снять выбор", self.clear_selection, "ghost",
@@ -402,11 +411,81 @@ class SmartCleanerTab(tk.Frame):
 
     # ==================== Сканирование ====================
 
-    def start_scan(self) -> None:
+    def _ask_trace(self):
         if self.scanning:
             return
+        window = tk.Toplevel(self)
+        window.title("Следы игры или программы")
+        window.transient(self.winfo_toplevel())
+        bg = theme.BACKGROUND_PANEL_COLOR
+        window.configure(bg=bg, padx=18, pady=16)
+        window.columnconfigure(0, weight=1)
+        previous = self.previous_query
+        title = tk.StringVar(value=previous.title if previous else "")
+        app_id = tk.StringVar(value=previous.steam_id if previous else "")
+        folder = tk.StringVar(value=previous.extra_folder if previous else "")
+        split = tk.BooleanVar(value=previous.split if previous else True)
+
+        def field(row, caption, variable):
+            tk.Label(window, text=caption, font=theme.FONT_UI_BOLD, bg=bg,
+                     fg=theme.TEXT_COLOR_MAIN).grid(row=row, columnspan=2, sticky="w", pady=(8, 4))
+            entry = tk.Entry(window, textvariable=variable, width=54, font=theme.FONT_UI,
+                             bg=theme.BACKGROUND_PANEL_COLOR_2, fg=theme.TEXT_COLOR_MAIN,
+                             insertbackground=theme.ACCENT_COLOR, relief=tk.FLAT)
+            entry.grid(row=row + 1, columnspan=1 if variable is folder else 2,
+                       sticky="ew", ipady=6)
+            return entry
+
+        first = field(0, "Название и варианты через точку с запятой", title)
+        tk.Label(window, text="Например, The Witcher 3; Witcher3  ·  Можно добавить имя папки",
+                 font=theme.FONT_SMALL, bg=bg, fg=theme.TEXT_COLOR_DIM).grid(
+                     row=2, columnspan=2, sticky="w", pady=(4, 6))
+        field(3, "Steam AppID для поиска по номеру игры (необязательно)", app_id)
+        field(5, "Дополнительная папка для поиска", folder)
+
+        def browse():
+            path = filedialog.askdirectory(parent=window, mustexist=True)
+            if path:
+                folder.set(path)
+
+        ui_kit.make_button(window, "Обзор…", browse).grid(row=6, column=1, padx=(8, 0))
+        ttk.Checkbutton(window, text="Показать содержимое найденных папок по отдельности",
+                        variable=split).grid(row=7, columnspan=2, sticky="w", pady=(14, 6))
+        tk.Label(window, text="Поиск в AppData, ProgramData, документах, Saved Games и библиотеках игр. "
+                 "Совпадение имени не гарантирует, что программа удалена. Проверьте пути.",
+                 wraplength=460, justify=tk.LEFT, bg=bg, fg=theme.TEXT_COLOR_DIM,
+                 font=theme.FONT_UI).grid(row=8, columnspan=2, sticky="w")
+        footer = tk.Frame(window, bg=bg)
+        footer.grid(row=9, columnspan=2, sticky="ew", pady=(16, 0))
+
+        def run(event=None):
+            try:
+                query = TraceQuery(title.get().strip(), app_id.get().strip(),
+                                   folder.get().strip(), split.get())
+            except ValueError as error:
+                messagebox.showwarning("Поиск", str(error), parent=window)
+                return
+            self.previous_query = query
+            self.recycle_var.set(True)
+            window.destroy()
+            self.start_scan(query)
+
+        ui_kit.make_button(footer, "Найти", run, "primary").pack(side=tk.RIGHT)
+        ui_kit.make_button(footer, "Отмена", window.destroy).pack(side=tk.RIGHT, padx=8)
+        window.bind("<Return>", run)
+        window.bind("<Escape>", lambda event: window.destroy())
+        window.grab_set()
+        first.focus_set()
+        first.selection_range(0, tk.END)
+
+    def start_scan(self, query: TraceQuery | None = None) -> None:
+        if self.scanning:
+            return
+        if query or self.trace_query:
+            self._reset_filters()
+        self.trace_query = query
         self.cancel_event = threading.Event()
-        self.checked_orphans = self.include_orphans.get()
+        self.checked_orphans = bool(query) or self.include_orphans.get()
         self.last_result = None
         self.count_text.set("")
         if self.view.get() == "Выбранные":
@@ -418,15 +497,16 @@ class SmartCleanerTab(tk.Frame):
         self._reset_cards()
         self._show_placeholder_details()
 
-        scanner = Scanner()
         threading.Thread(
-            target=self._scan_worker, args=(scanner,), daemon=True,
+            target=self._scan_worker, args=(query,), daemon=True,
         ).start()
 
-    def _scan_worker(self, scanner: Scanner) -> None:
+    def _scan_worker(self, query: TraceQuery | None) -> None:
         try:
+            scanner = TraceScanner(query) if query else Scanner()
+            options = {} if query else {"include_orphans": self.checked_orphans}
             result = scanner.scan(
-                include_orphans=self.checked_orphans,
+                **options,
                 progress_cb=self._on_progress,
                 cancel_event=self.cancel_event,
             )
@@ -471,6 +551,11 @@ class SmartCleanerTab(tk.Frame):
             )
             return
 
+        if self.trace_query:
+            label = self.trace_query.title or f"Steam {self.trace_query.steam_id}"
+            self.status_var.set(f"Следы «{label[:42]}» · найдено: {len(result.items)} · ошибок: {result.errors}")
+            return
+
         self.status_var.set(
             f"Анализ за {result.duration:.1f} с · правил: {result.rules_checked} · ошибок: {result.errors}"
         )
@@ -499,6 +584,8 @@ class SmartCleanerTab(tk.Frame):
                 self.progress.start(12)
             except Exception:
                 pass
+            self.trace_btn.configure(state=tk.DISABLED)
+            self.safe_btn.configure(state=tk.DISABLED)
             self.scan_btn.configure(state=tk.DISABLED)
             self.delete_btn.configure(state=tk.DISABLED)
             self.cancel_btn.configure(state=tk.NORMAL)
@@ -510,6 +597,8 @@ class SmartCleanerTab(tk.Frame):
                 self.progress.pack_forget()
             except Exception:
                 pass
+            self.trace_btn.configure(state=tk.NORMAL)
+            self.safe_btn.configure(state=tk.DISABLED if self.trace_query else tk.NORMAL)
             self.scan_btn.configure(state=tk.NORMAL)
             self._update_count()
             self.cancel_btn.configure(state=tk.DISABLED)
@@ -581,6 +670,8 @@ class SmartCleanerTab(tk.Frame):
             message = "Идёт анализ…"
         elif self.last_result is None:
             message = "Нажмите «Анализ», чтобы начать поиск"
+        elif self.trace_query and not self.items:
+            message = "Совпадений нет. Попробуйте другое название папки или Steam AppID."
         elif filtered:
             message = "Ничего не найдено по фильтру"
         else:
@@ -686,6 +777,8 @@ class SmartCleanerTab(tk.Frame):
         self.details.delete("1.0", tk.END)
         self.details.insert(
             tk.END,
+            "Для поиска сохранений и настроек нажмите\n"
+            "«Найти следы игры или программы».\n\n"
             "Здесь появятся сведения о выбранном элементе:\n"
             "размер, уровень риска, описание и путь.\n\n"
             "Управление\n"
@@ -743,7 +836,9 @@ class SmartCleanerTab(tk.Frame):
             tk.END,
             "содержимое папки\n" if item.contents_only else "папка или файл\n",
         )
-        if item.is_orphan:
+        if item.rule_id == "app_trace":
+            self.details.insert(tk.END, "Возможное совпадение. Проверьте путь.\n", "caution")
+        elif item.is_orphan:
             self.details.insert(
                 tk.END, "Тип: остаток удалённой программы\n", "caution",
             )
@@ -857,6 +952,8 @@ class SmartCleanerTab(tk.Frame):
         listing.tag_configure("normal", foreground=theme.ACCENT_COLOR)
         for item in sorted(selected, key=lambda i: (id(i) in visible, i.risk is Risk.SAFE)):
             label = "Содержимое папки" if item.contents_only else "Целиком"
+            if item.rule_id == "app_trace":
+                label += f" · {item.category}"
             if id(item) not in visible:
                 label += " · скрыто фильтром"
             listing.insert(tk.END, f"{item.risk.label} · {label} · {_human(item.size)}\n",
@@ -919,7 +1016,7 @@ class SmartCleanerTab(tk.Frame):
             for path, error in outcome.failed[:5]:
                 lines.append(f"• {path}: {error}")
         messagebox.showinfo("Умная очистка", "\n".join(lines))
-        self.start_scan()
+        self.start_scan(self.trace_query)
 
     def export_report(self) -> None:
         if not self.items:

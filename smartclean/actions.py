@@ -156,7 +156,17 @@ def delete_items(
                 complete = False
                 continue
             try:
-                size = fsutil.measure_path(target, cancel_event)
+                if item.rule_id == "app_trace":
+                    snapshot = fsutil.trace_snapshot(target, cancel_event)
+                    if snapshot is None:
+                        complete = False
+                        break
+                    size, executable, fingerprint = snapshot
+                    if (executable or fingerprint != item.extra.get("trace_fingerprint")
+                            or os.path.realpath(target) != item.extra.get("trace_realpath")):
+                        raise OSError("Данные изменились. Повторите поиск.")
+                else:
+                    size = fsutil.measure_path(target, cancel_event)
                 if cancel_event is not None and cancel_event.is_set():
                     complete = False
                     break

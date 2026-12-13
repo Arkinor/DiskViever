@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import threading
@@ -18,6 +19,32 @@ def is_link(target: str | os.DirEntry) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
+
+
+def trace_snapshot(path: str, cancel_event=None):
+    """Сверяем имена и метаданные дерева без чтения содержимого файлов."""
+    digest = hashlib.sha256()
+    size = 0
+    executable = False
+    stack = [path]
+    while stack:
+        if cancel_event and cancel_event.is_set():
+            return None
+        current = stack.pop()
+        info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise OSError("Внутри обнаружена ссылка или точка повторной обработки.")
+        digest.update(os.fsencode(current))
+        digest.update(str((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)).encode())
+        if stat.S_ISDIR(info.st_mode):
+            stack.extend(os.path.join(current, name) for name in sorted(os.listdir(current)))
+        else:
+            size += info.st_size
+            if os.path.splitext(current)[1].casefold() in {".exe", ".dll", ".sys", ".msi"}:
+                executable = True
+    return size, executable, digest.digest()
 
 
 def measure_path(path: str, cancel_event: threading.Event | None = None) -> int:
